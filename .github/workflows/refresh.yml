@@ -1,0 +1,133 @@
+name: Refresh Sydney EPG
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '25 18 * * *'
+  push:
+    paths:
+      - '.github/workflows/refresh.yml'
+permissions:
+  contents: write
+concurrency:
+  group: sydney-epg
+  cancel-in-progress: false
+jobs:
+  refresh:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Download programme schedules
+        run: |
+          set -euo pipefail
+          for region in AU1 UK1 US_LOCALS1 US2; do
+            curl -fL --retry 2 --connect-timeout 30 --max-time 300 "https://epgshare01.online/epgshare01/epg_ripper_${region}.xml.gz" -o "${region}.gz"
+            gzip -t "${region}.gz"
+          done
+      - name: Build and validate XMLTV
+        run: |
+          python3 - <<'PY'
+          import gzip, json, re, tempfile, shutil
+          from collections import defaultdict
+          from datetime import datetime, timedelta, timezone
+          from zoneinfo import ZoneInfo
+          import xml.etree.ElementTree as ET
+          now=datetime.now(timezone.utc).replace(microsecond=0)
+          end=now+timedelta(days=3)
+          syd=ZoneInfo('Australia/Sydney')
+          def parse(v):
+              if not v or not re.fullmatch(r'\d{14} [+-]\d{4}',v): raise ValueError('missing offset')
+              return datetime.strptime(v,'%Y%m%d%H%M%S %z').astimezone(timezone.utc)
+          def local(d): return d.astimezone(syd).strftime('%Y%m%d%H%M%S %z')
+          assert local(parse('20261226200000 -0500'))=='20261227120000 +1100'
+          assert local(parse('20260701200000 +0100'))=='20260702050000 +1000'
+          assert local(parse('20261003160000 +0000'))=='20261004030000 +1100'
+          sports=set('FoxSportsNews.au FoxCricket.au FoxLeague.au FoxSports503.au FoxFooty.au FoxSports505.au FoxSports506.au FoxSportsMore.au ESPN.au ESPN2.au Racingcom.au'.split())
+          au=r'^(10(Bold|Peach|Drama|Comedy|Shake)?|7(Bravo|flix|mate|TWO)?|9(Gem|Go|Life|Rush)?|ABC(Entertains|Entertainment|Family|Kids|News)?|SBS(Food|Viceland|2|WorldMovies|WorldWatch)?|NITV|Nickelodeon)(Sydney|Adelaide|Brisbane|Hobart|Melbourne|Perth)\.au$'
+          uk=r'^(BBC\.(One|Two|Three|Four|News|Parliament|ALBA|RB)|BBCScotland|CBBC|CBeebies|ITV[1-4]|ITV\.(Quiz|Be)|STV|UTV|Channel\.[45](\.|\+|$)|4seven|5(ACTION|SELECT|STAR|USA|\.USA)|E4|Film4|More4|S4C|Sky\.(Arts|News)|U(and|&|\.)|Dave|Drama|Yesterday|Really|Quest|DMAX|BLAZE|Challenge|GREAT!|Legend|PBS\.America|Food\.Network|HGTV|GB\.News|POP|Talking\.Pictures|Rewind\.TV|QVC)'
+          us=r'^(?:[KW](?:[A-Z]{2,3}|[0-9]{2}[A-Z]{2,3})(?:[-.]?(?:DT|LD|CD|TV|D|CA)?[0-9]*)?|[A-Z0-9]+\.\([KW][A-Z0-9-]+\).*)\.us_locals1$'
+          network=r'^(ABC\.National\.Feed|CBS\.Streaming\.SD\.East\.feed|CBS\.West|NBC\.National|NBC\.West|FOX\.National|FOX\.West|PBS\.|CW\.|Antenna\.TV|Bounce\.TV|BUZZR|Catchy\.Comedy|CHARGE!|Comet|MeTV|Laff|Cozi|ION\.|Grit|Heroes\.and\.Icons|This\.TV|Start\.TV|TBD|Dabl|Court\.TV|Univision|Telemundo)'
+          def group(region,cid):
+              if region=='AU1':
+                  if cid in sports:return 'KAYO'
+                  if re.match(au,cid,re.I) or cid in {'7Bravo.au','SBS World Watch'}:return 'AU'
+              if region=='UK1' and re.match(uk,cid,re.I):return 'UK'
+              if region=='US_LOCALS1' and re.match(us,cid,re.I):return 'US'
+              if region=='US2' and re.match(network,cid,re.I):return 'US'
+          def has(e,t):return any((x.text or '').strip() for x in e.findall(t))
+          channels={}; groups={}; coverage=defaultdict(list); seen=defaultdict(set); counts=defaultdict(int); samples=defaultdict(list); missing_desc=0; invalid=0
+          audit={'ABCSydney.au','SBSSydney.au','ITV1.HD.uk','FoxCricket.au','WABC-DT.us_locals1'}
+          with tempfile.TemporaryFile() as spool:
+              for region in ('AU1','UK1','US_LOCALS1','US2'):
+                  print('Processing',region,flush=True)
+                  with gzip.open(region+'.gz','rb') as source:
+                      it=ET.iterparse(source,events=('start','end')); _,root=next(it); depth=0
+                      assert root.tag=='tv'
+                      for event,e in it:
+                          if event=='start': depth+=1; continue
+                          if depth==1:
+                              if e.tag=='channel':
+                                  cid=e.get('id',''); g=group(region,cid)
+                                  if g and cid not in channels and has(e,'display-name'):
+                                      channels[cid]=ET.tostring(e,encoding='utf-8');groups[cid]=g
+                              elif e.tag=='programme':
+                                  cid=e.get('channel','')
+                                  if cid in channels:
+                                      try:
+                                          a,b=parse(e.get('start')),parse(e.get('stop'))
+                                          if b<=a or not has(e,'title'):raise ValueError('bad programme')
+                                          if b>now and a<end:
+                                              key=(a,b,e.findtext('title'))
+                                              if key not in seen[cid]:
+                                                  seen[cid].add(key)
+                                                  if not has(e,'desc'):
+                                                      missing_desc+=1
+                                                      for old in e.findall('desc'):e.remove(old)
+                                                      d=ET.Element('desc',lang='en');d.text='Description not supplied by guide source.'
+                                                      pos=0
+                                                      for child in e:
+                                                          if child.tag not in ('title','sub-title'):break
+                                                          pos+=1
+                                                      e.insert(pos,d)
+                                                  e.set('start',local(a));e.set('stop',local(b))
+                                                  for attr in ('pdc-start','vps-start'):
+                                                      if e.get(attr):
+                                                          try:e.set(attr,local(parse(e.get(attr))))
+                                                          except ValueError:e.attrib.pop(attr,None)
+                                                  spool.write(ET.tostring(e,encoding='utf-8')+b'\n');coverage[cid].append((a,b));counts[cid]+=1
+                                                  if cid in audit and len(samples[cid])<12:samples[cid].append(dict(title=e.findtext('title'),start=local(a),stop=local(b)))
+                                      except ValueError:invalid+=1
+                              root.remove(e);e.clear()
+                          depth-=1
+              summary=defaultdict(int);gaps=[];logos=[];overlaps=[]
+              for cid,ch in channels.items():
+                  if not counts[cid]:continue
+                  summary[groups[cid]]+=1
+                  if not any(x.get('src','').startswith(('https://','http://')) for x in ET.fromstring(ch).findall('icon')):logos.append(cid)
+                  cursor=now; gap=False; overlap=False
+                  for a,b in sorted(coverage[cid]):
+                      if a>cursor:gap=True
+                      if a<cursor and cursor>now:overlap=True
+                      cursor=max(cursor,b)
+                  if gap or cursor<end:gaps.append(cid)
+                  if overlap:overlaps.append(cid)
+              report=dict(generated=local(now),required_through=local(end),channels=dict(summary),programmes=sum(counts.values()),missing_kayo=sorted(sports-set(k for k,v in counts.items() if v)),missing_logos=logos,missing_descriptions=missing_desc,invalid_programmes=invalid,incomplete_72h=gaps,overlaps=overlaps,verification=dict(status='broadcaster comparison pending',samples=samples))
+              with open('quality.json','w') as f:json.dump(report,f,ensure_ascii=False,indent=2)
+              print('Channels',dict(summary),'programmes',sum(counts.values()),'incomplete 72 hours',len(gaps),'missing logos',len(logos),'Kayo missing',report['missing_kayo'])
+              assert all(summary[g]>0 for g in ('AU','UK','US')),'No fresh schedules for a required country; keeping existing release.'
+              spool.seek(0)
+              with gzip.open('guide.xml.gz','wb') as out:
+                  out.write(b'<?xml version="1.0" encoding="UTF-8"?>\n<tv generator-info-name="Sydney XMLTV">\n')
+                  for cid in sorted(channels):
+                      if counts[cid]:out.write(channels[cid]+b'\n')
+                  shutil.copyfileobj(spool,out);out.write(b'</tv>\n')
+          PY
+          gzip -t guide.xml.gz
+      - name: Publish stable EPG download
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          if ! gh release view guide >/dev/null 2>&1; then
+            gh release create guide --title 'Sydney XMLTV guide' --notes 'Daily source: EPGSHARE01. Times converted to Australia/Sydney; quality.json records coverage and gaps.' --target main
+          fi
+          gh release upload guide guide.xml.gz quality.json --clobber
